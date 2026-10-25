@@ -971,3 +971,18 @@ Verification:
 - `Expatriate` is determined by `StaffNo` prefix `MTIBJ`
 - `Indonesia` includes non-empty employee IDs that do not start with `MTIBJ`
 - Verification passed with `npx tsc --noEmit` and direct API checks for both groups
+
+2026-10-25
+
+## Feature:
+- Contractor tab: add PT Gardatama Nusantara
+
+## Changes:
+- Added `PT Gardatama Nusantara` (`%Gardatama Nusantara%`) to `CONTRACTOR_COMPANIES` in `backend/routes/attendance.ts`
+
+## Notes:
+- Contractor identity and scans come from DataDBEnt `CardDB` + `tblTransaction`, not RanHR; RanHR only supplies the optional schedule and is the optional push target
+- CardDB holds 23 active Gardatama Nusantara cards (`90470001`–`90470023`, spelled `PT. Gardatama Nusantara`) plus one deleted card spelled `PT GARDATAMA NUSANTARA`; the pattern covers both and does not match `PT Dale Esa Gardatama`
+- Not yet in RanHR: 0 of 21 staff in the Orange employee view, and `sp_it_get_day_type` resolves none under `MTI-GAN` or `MTI`, so Schedule/Status render N/A. `9047` is intentionally not added to `ORANGE_COMPANY_ID_PREFIX_MAP` or `ATTENDANCE_STAFF_PREFIXES` until RanHR registers them
+- `docs/openapi.yaml` unchanged: `/api/attendance/contractors` keeps the same response shape and is outside the documented operations contract
+- Verification passed with `npx tsc --noEmit`, ESLint on the changed file, and local API checks: `/api/attendance/contractors?from=2026-10-25&to=2026-10-25` returns 13 Gardatama Nusantara rows with other companies unchanged; `search=90470001` returns that employee's scans

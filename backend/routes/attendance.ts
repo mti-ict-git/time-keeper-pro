@@ -26,6 +26,7 @@ const CONTRACTOR_COMPANIES = [
   { name: "PT Global Arrow", like: "%Global Arrow%" },
   { name: "PT Hajampo Asia Mineral", like: "%Hajampo Asia Mineral%" },
   { name: "PT Widya Industrial Multiteknik", like: "%Widya Ind%Multiteknik%" },
+  { name: "PT Gardatama Nusantara", like: "%Gardatama Nusantara%" },
 ];
 const CONTRACTOR_COMPANY_PATTERNS = CONTRACTOR_COMPANIES.map((c) => c.like);
 const CONTRACTOR_DEFAULT_WINDOW_DAYS = 7;
