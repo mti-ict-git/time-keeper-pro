@@ -35,3 +35,14 @@ Allow local administrators to execute bounded schedule recovery and attendance r
 - `git diff --check`: passed.
 - No production backfill or replay was executed during implementation.
 
+
+## Maintenance: Halte SS - Makarti controller (2026-10-26)
+
+Status: complete
+
+- Objective: include scans from `Halte SS - Makarti` in default attendance ingest.
+- Sources: `docs/functional-specification.md`, `backend/attendance_report_modv8_1.py`.
+- [x] Extend the default controller list and document environment override behavior.
+- Output: updated default ingest allowlist.
+- Verification: Python AST parse passed; diff reviewed for a single controller addition. No live ingest, push, or backfill executed.
+- OpenAPI reviewed: no route, payload, or API contract changes required.

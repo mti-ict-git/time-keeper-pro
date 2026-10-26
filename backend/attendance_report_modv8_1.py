@@ -129,7 +129,8 @@ def get_config():
             'FR-Chloride Pos Security-5633',
             'FR-Pyrite Office-5635',
             'FR-Pyrite Toilet-3104',
-            'FR-Pyrite Warehouse-4522'
+            'FR-Pyrite Warehouse-4522',
+            'Halte SS - Makarti'
         ]
 
     config = {

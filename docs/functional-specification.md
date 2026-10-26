@@ -13,3 +13,7 @@ An authorized operator can:
 
 All operations require an API key and an allowed source IP. All-user, replace, and replay mutations require `confirm: true`.
 
+
+## Attendance controller eligibility
+
+The default attendance ingest controller allowlist includes `Halte SS - Makarti`. `TR_CONTROLLER_LIST`, when supplied, overrides the default list. This filter applies when reading source scans; historical scans require a bounded backfill if already passed by the incremental watermark.

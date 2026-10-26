@@ -986,3 +986,9 @@ Verification:
 - Not yet in RanHR: 0 of 21 staff in the Orange employee view, and `sp_it_get_day_type` resolves none under `MTI-GAN` or `MTI`, so Schedule/Status render N/A. `9047` is intentionally not added to `ORANGE_COMPANY_ID_PREFIX_MAP` or `ATTENDANCE_STAFF_PREFIXES` until RanHR registers them
 - `docs/openapi.yaml` unchanged: `/api/attendance/contractors` keeps the same response shape and is outside the documented operations contract
 - Verification passed with `npx tsc --noEmit`, ESLint on the changed file, and local API checks: `/api/attendance/contractors?from=2026-10-25&to=2026-10-25` returns 13 Gardatama Nusantara rows with other companies unchanged; `search=90470001` returns that employee's scans
+
+2026-10-26
+
+- Added `Halte SS - Makarti` to the default attendance ingest controller allowlist.
+- Updated functional specification and maintenance roadmap evidence.
+- Verification: Python AST parse passed; no production execution. `docs/openapi.yaml` reviewed and unchanged because API contracts are unaffected.
