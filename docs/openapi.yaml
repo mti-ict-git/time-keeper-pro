@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Time Keeper Pro Operations API
-  version: 1.0.0
+  version: 1.0.1
   description: Protected recovery operations. Legacy application routes are outside this initial contract.
 servers:
   - url: http://10.60.10.59:5000
@@ -110,6 +110,13 @@ paths:
   /api/operations/attendance/push:
     post:
       summary: Queue filtered attendance forwarding or replay
+      description: >-
+        The job runs the attendance script's push (`--push-mcg`). It commits rows to Orange
+        `mcg_clocking_tbl` in chunks and marks each chunk processed only after Orange has committed it.
+        If any row is not pushed (a lost Orange transaction, a failed commit, or a row whose own insert
+        failed), the job ends `failed` and `error` holds the script's stderr, ending with
+        `Orange push failed: ...`. Rows pushed before that stay pushed; the rest stay pending for a
+        later push.
       requestBody:
         required: true
         content:

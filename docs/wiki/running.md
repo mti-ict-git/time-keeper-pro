@@ -111,6 +111,14 @@ Watch mode:
 npm run test:watch
 ```
 
+Python tests for the attendance script's Orange push (standard library `unittest`; they need `pymssql` and `pandas` installed but no database):
+
+```bash
+python -B -m unittest discover -s backend/tests -v
+```
+
+`-B` keeps Python from rewriting the `.pyc` files that are tracked under `backend/__pycache__`.
+
 ## Troubleshooting
 
 - Vite proxy backend port mismatch:
@@ -121,6 +129,10 @@ npm run test:watch
 - Backend container shows `Up ... (unhealthy)` and port 5000 refuses connections:
   - The API process is not running. Save its log first (`docker logs -t --tail 200 timekeeper-backend > backend.log 2>&1`), then run `docker compose restart backend`.
   - The API takes a while to start listening, about 20 s on a workstation. A `curl -s` sent straight after the restart prints nothing; use `curl -sS` to see the connection error, and retry.
+- An attendance run shows `success: false` with `Exited with code 2: Orange push failed: ...`:
+  - The Orange push did not get every row through. Rows it pushed are in Orange and marked; the others are still pending (`Processed = 0`) and nothing needs to be undone.
+  - `Stopped after pushing ...` means the push stopped early, for example on a lost connection or a deadlock that persisted. The `mcg_push_v1` slot in `AttendanceJobState` stays on the previous slot, so the next 10-minute run tries again by itself.
+  - `... rows failed and stay pending; first: ID ...` means each of those rows failed on its own, usually on a value Orange rejects. The slot is closed; fix the named row in `tblAttendanceReport`, and the next push sends it.
 - The UI shows `Failed to fetch …: 500` with no other message:
   - The Vite proxy could not reach the backend, because it is down or still starting. Errors from the backend itself always include a message.
 

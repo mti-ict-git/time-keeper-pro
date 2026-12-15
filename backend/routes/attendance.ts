@@ -9,6 +9,7 @@ import { getDataDbPool } from "../dataDb";
 import { getTableColumns } from "../utils/introspection";
 import { formatTime, formatDate, toBoolNextDay } from "../utils/format";
 import { errorMessage, runThenReschedule } from "../utils/scheduler";
+import { describeFailedExit } from "../utils/processExit";
 
 export const attendanceRouter = Router();
 
@@ -987,7 +988,7 @@ function runAttendancePythonWithArgs(args: string[], envOverride?: Record<string
         durationMs: finishedAt.getTime() - startedAt.getTime(),
         success: code === 0 && !timedOut,
         exitCode: typeof code === "number" ? code : null,
-        error: timedOut ? `Timed out after ${attRunTimeoutMs}ms` : code === 0 ? undefined : `Exited with code ${String(code)}`,
+        error: timedOut ? `Timed out after ${attRunTimeoutMs}ms` : code === 0 ? undefined : describeFailedExit(code, err),
         stdout: out,
         stderr: err,
       });

@@ -6,9 +6,12 @@ import logging
 import argparse
 import base64
 import os
+import re
+import sys
 import warnings
 import platform
 from datetime import timezone
+from time import sleep
 
 try:
     from zoneinfo import ZoneInfo
@@ -284,13 +287,23 @@ def should_auto_push_now(config, window_minutes, dry_run=False):
         except Exception:
             pass
 
-def save_auto_push_state(config, slot, error_message):
+def save_auto_push_state(config, slot, error_message, slot_done=None):
+    """
+    Record a push attempt for slot in AttendanceJobState (mcg_push_v1).
+
+    slot_done defaults to "no error". A slot that is not done keeps the previous
+    slot, so the next --run-10min run pushes again. A push that went through
+    every row but left some rows pending passes slot_done=True with an error:
+    retrying would not help those rows, and the error stays visible.
+    """
+    if slot_done is None:
+        slot_done = not error_message
     conn_state = connect_data_employee(config)
     try:
         ensure_attendance_job_state_table(conn_state)
         prev = load_attendance_job_state(conn_state, "mcg_push_v1")
         keep_slot = None if not prev else prev.get("LastProcessedCardNo")
-        next_slot = keep_slot if error_message else slot
+        next_slot = slot if slot_done else keep_slot
         save_attendance_job_state(conn_state, "mcg_push_v1", None, next_slot, datetime.now(), error_message)
     finally:
         try:
@@ -896,79 +909,350 @@ def insert_data_to_tbl_attendance_report(row, cursor, conn_data_db=None, force_r
         return "error"
 
 
-def insert_data_to_mcg_clocking_tbl(row, cursor, update_cursor):
+# --------------------------------------------------------------------------
+# 6.1 ORANGE PUSH (mcg_clocking_tbl)
+# --------------------------------------------------------------------------
+# The push copies Clock In/Out rows of tblAttendanceReport (EmployeeWorkflow)
+# into ORANGE mcg_clocking_tbl and marks them Processed = 1. The two databases
+# share no transaction, so the push works in chunks: commit a chunk in Orange,
+# then mark exactly those rows and commit the marks. A failure can leave
+# committed Orange rows unmarked, and the next push finds them and only marks
+# them. It never marks a row that Orange does not have.
+
+DEFAULT_PUSH_CHUNK_ROWS = 100
+MAX_PUSH_CHUNK_ROWS = 1000
+# SQL Server rolls back the whole transaction of the session it picks as
+# deadlock victim, so the chunk can simply run again.
+SQL_ERROR_DEADLOCK_VICTIM = 1205
+PUSH_DEADLOCK_RETRIES = 2
+# Exit code of a run whose Orange push failed. The Node runner records any
+# non-zero exit as a failed run.
+PUSH_FAILED_EXIT_CODE = 2
+
+
+class MCGPushResult(object):
+    """What one push did. Rows not in pushed_rows are still Processed = 0."""
+
+    def __init__(self, total, chunk_rows):
+        self.total = total
+        self.chunk_rows = chunk_rows
+        self.pushed_rows = []       # in Orange and marked Processed = 1
+        self.inserted = 0           # of those, inserted by this push
+        self.already_in_orange = 0  # of those, found in Orange and only marked
+        self.failed = []            # (row, message): statement failed, row left pending
+        self.deadlock_retries = 0
+        self.stop_reason = None     # set when the push stopped before the last row
+
+    @property
+    def pushed(self):
+        return len(self.pushed_rows)
+
+    @property
+    def pending(self):
+        return self.total - self.pushed
+
+    def describe_failure(self):
+        parts = []
+        if self.stop_reason:
+            parts.append(
+                f"Stopped after pushing {self.pushed} of {self.total} rows: {self.stop_reason}. "
+                f"The other {self.pending} rows stay pending for the next push."
+            )
+        if self.failed:
+            row, message = self.failed[0]
+            parts.append(
+                f"{len(self.failed)} rows failed and stay pending; first: ID {row.get('ID')} "
+                f"({row.get('StaffNo')} at {row.get('Transaction Date Time')}): {message}"
+            )
+        return " ".join(parts)
+
+
+class MCGPushError(Exception):
     """
-    Insert a record into mcg_clocking_tbl (if function_key is 0 or 1) 
-    and update tblAttendanceReport Processed to 1 upon success.
-    
-    Returns True if inserted successfully,
-    Returns False if it skipped or failed.
+    The push did not get every row into Orange. Rows it pushed are committed
+    and marked, so the result is still worth reporting.
+
+    aborted: the push stopped early (a transaction, connection or commit was
+    lost) and running it again is the fix. Otherwise it went through every row
+    and only rows whose own statement failed were left pending.
+    """
+
+    def __init__(self, result):
+        super().__init__(result.describe_failure())
+        self.result = result
+
+    @property
+    def aborted(self):
+        return self.result.stop_reason is not None
+
+
+class _ChunkLost(Exception):
+    """The Orange transaction holding the current chunk is gone."""
+
+    def __init__(self, cause):
+        super().__init__(_describe_db_error(cause))
+        self.retryable = _sql_error_number(cause) == SQL_ERROR_DEADLOCK_VICTIM
+
+
+def _push_chunk_rows():
+    raw = os.getenv("ATTENDANCE_PUSH_CHUNK_ROWS")
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_PUSH_CHUNK_ROWS
+    return min(MAX_PUSH_CHUNK_ROWS, max(1, value))
+
+
+def _sql_error_number(exc):
+    """pymssql passes the SQL Server error number as the first exception argument."""
+    args = getattr(exc, "args", None) or ()
+    if args and isinstance(args[0], int):
+        return args[0]
+    return None
+
+
+def _db_error_detail(text):
+    """The first meaningful line of a SQL Server message, without DB-Lib boilerplate."""
+    text = text.replace("\\n", "\n").replace("DB-Lib error message", "\nDB-Lib error message")
+    useful = [
+        line.strip() for line in text.splitlines()
+        if line.strip()
+        and not line.strip().startswith("DB-Lib error message")
+        and not line.strip().startswith("General SQL Server error")
+    ]
+    return useful[0] if useful else text.strip()
+
+
+def _describe_db_error(exc):
+    """One readable line for an exception."""
+    args = getattr(exc, "args", None) or ()
+    if len(args) >= 2 and isinstance(args[0], int):
+        text = args[1].decode("utf-8", "replace") if isinstance(args[1], bytes) else str(args[1])
+        return f"error {args[0]}: {_db_error_detail(text)}"
+    text = str(exc)
+    # pymssql's commit() and rollback() wrap the server error as text, e.g.
+    # "Cannot commit transaction: (3902, b'The COMMIT TRANSACTION ...')".
+    wrapped = re.search(r"\((\d+), b(['\"])(.*)\2\)\s*$", text, re.S)
+    if wrapped:
+        prefix = text[:wrapped.start()].strip()
+        detail = f"error {wrapped.group(1)}: {_db_error_detail(wrapped.group(3))}"
+        return f"{prefix} {detail}" if prefix else detail
+    return f"{type(exc).__name__}: {text}"
+
+
+def _transaction_alive(conn):
+    """
+    True while conn still has an open transaction that can commit.
+
+    pymssql opens a transaction with BEGIN TRAN and then trusts it. When SQL
+    Server rolls that transaction back by itself, as it does for a deadlock
+    victim, pymssql does not notice: every later statement commits on its own
+    and the final COMMIT fails with error 3902. That happened on 2026-12-15.
+    So after any error, ask the server before going on.
     """
     try:
-        terminal_id = row['UnitNo']  # or a default if missing
-        finger_print_id = str(row['StaffNo'])
-        date_log = row['Transaction Date'].strftime('%Y-%m-%d 00:00:00')
-        time_log = row['Transaction Date Time'].strftime('%H:%M')
-
-        # Map "Clock In" => function_key=0, "Clock Out" => function_key=1
-        if row['ClockEvent'] == 'Clock In':
-            function_key = 0
-        elif row['ClockEvent'] == 'Clock Out':
-            function_key = 1
-        else:
-            function_key = None
-
-        date_time = row['Transaction Date Time'].strftime('%Y-%m-%d %H:%M:%S')
-        status_clock = 'NEW'
-        insert_date = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-
-        # Only insert if function_key is 0 or 1
-        if function_key is not None:
-            cursor.execute(
-                "SELECT TOP 1 1 FROM dbo.mcg_clocking_tbl WHERE finger_print_id = %s AND date_time = %s AND function_key = %s",
-                (finger_print_id, date_time, function_key)
-            )
-            exists = cursor.fetchone() is not None
-            if not exists:
-                cursor.execute("""
-                    INSERT INTO dbo.mcg_clocking_tbl (
-                        terminal_id, finger_print_id, date_log, time_log, function_key, 
-                        date_time, status_clock, insert_date
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                """, (
-                    terminal_id, finger_print_id, date_log, time_log, function_key,
-                    date_time, status_clock, insert_date
-                ))
-                logging.info(f"Inserted into mcg_clocking_tbl for {row['StaffNo']} at {row['Transaction Date Time']}")
-            if 'ID' in row and row['ID'] is not None:
-                update_cursor.execute("""
-                    UPDATE dbo.tblAttendanceReport
-                    SET Processed = 1, PushedAt = GETDATE()
-                    WHERE ID = %s
-                """, (int(row['ID']),))
-            else:
-                update_cursor.execute("""
-                    UPDATE dbo.tblAttendanceReport
-                    SET Processed = 1, PushedAt = GETDATE()
-                    WHERE StaffNo = %s AND TrDateTime = %s AND TrController = %s AND ClockEvent = %s
-                """, (
-                    str(row['StaffNo']),
-                    row['Transaction Date Time'].strftime('%Y-%m-%d %H:%M:%S'),
-                    str(row.get('TrController', '')),
-                    str(row['ClockEvent'])
-                ))
-            return True
-        else:
-            # If ClockEvent is neither 'Clock In' nor 'Clock Out', we skip
-            logging.info(f"Skipped inserting to mcg_clocking_tbl for StaffNo={row['StaffNo']} "
-                         f"(ClockEvent={row['ClockEvent']})")
-            return False
-
-    except Exception as e:
-        logging.error(f"Failed to insert into mcg_clocking_tbl for {row['StaffNo']} "
-                      f"at {row['Transaction Date Time']}. Error: {str(e)}")
+        cursor = conn.cursor()
+        try:
+            cursor.execute("SELECT @@TRANCOUNT, XACT_STATE()")
+            row = cursor.fetchone()
+        finally:
+            cursor.close()
+    except Exception:
         return False
+    if row is None:
+        return False
+    trancount, xact_state = int(row[0]), int(row[1])
+    return trancount > 0 and xact_state != -1
+
+
+def _rollback_quietly(conn):
+    try:
+        conn.rollback()
+    except Exception:
+        pass
+
+
+def _mcg_function_key(clock_event):
+    if clock_event == 'Clock In':
+        return 0
+    if clock_event == 'Clock Out':
+        return 1
+    return None
+
+
+def _push_row_from_report(r):
+    """A tblAttendanceReport row (cursor as_dict) in the shape the push and its report use."""
+    return {
+        'ID': r.get('ID'),
+        'StaffNo': r.get('StaffNo'),
+        'Transaction Date Time': r.get('TrDateTime'),
+        'Transaction Date': r.get('TrDate'),
+        'TrController': r.get('TrController'),
+        'ClockEvent': r.get('ClockEvent'),
+        'UnitNo': r.get('UnitNo')
+    }
+
+
+def _insert_mcg_row(cursor, row):
+    """
+    Insert one Clock In/Out row into mcg_clocking_tbl unless Orange already has
+    it (same finger_print_id, date_time and function_key). Returns "inserted"
+    or "exists"; every error propagates.
+    """
+    function_key = _mcg_function_key(row['ClockEvent'])
+    if function_key is None:
+        raise ValueError(f"ClockEvent {row['ClockEvent']!r} is not pushed to Orange")
+    finger_print_id = str(row['StaffNo'])
+    date_time = row['Transaction Date Time'].strftime('%Y-%m-%d %H:%M:%S')
+    cursor.execute(
+        "SELECT TOP 1 1 FROM dbo.mcg_clocking_tbl WHERE finger_print_id = %s AND date_time = %s AND function_key = %s",
+        (finger_print_id, date_time, function_key)
+    )
+    if cursor.fetchone() is not None:
+        return "exists"
+    cursor.execute("""
+        INSERT INTO dbo.mcg_clocking_tbl (
+            terminal_id, finger_print_id, date_log, time_log, function_key,
+            date_time, status_clock, insert_date
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+    """, (
+        row['UnitNo'],
+        finger_print_id,
+        row['Transaction Date'].strftime('%Y-%m-%d 00:00:00'),
+        row['Transaction Date Time'].strftime('%H:%M'),
+        function_key,
+        date_time,
+        'NEW',
+        datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    ))
+    return "inserted"
+
+
+def _push_mcg_chunk(conn_orange, cursor_orange, chunk):
+    """
+    Insert one chunk inside the open Orange transaction, without committing.
+
+    Returns (done, failed). done holds (row, "inserted" | "exists"). failed
+    holds (row, message) for rows whose own statement failed while the
+    transaction survived, as a bad value does; those rows stay pending.
+    Raises _ChunkLost as soon as the transaction itself is gone, so nothing
+    runs outside it.
+    """
+    done = []
+    failed = []
+    for row in chunk:
+        try:
+            done.append((row, _insert_mcg_row(cursor_orange, row)))
+        except Exception as e:
+            if not _transaction_alive(conn_orange):
+                raise _ChunkLost(e)
+            message = _describe_db_error(e)
+            logging.error(
+                f"Orange push: ID {row.get('ID')} ({row.get('StaffNo')} at "
+                f"{row.get('Transaction Date Time')}) left pending. {message}"
+            )
+            failed.append((row, message))
+    return done, failed
+
+
+def _mark_rows_pushed(cursor_emp, ids):
+    placeholders = ", ".join(["%s"] * len(ids))
+    cursor_emp.execute(
+        f"UPDATE dbo.tblAttendanceReport SET Processed = 1, PushedAt = GETDATE() WHERE ID IN ({placeholders})",
+        tuple(int(i) for i in ids)
+    )
+
+
+def _push_rows_to_mcg(conn_orange, conn_emp, rows, chunk_rows=None):
+    """
+    Push rows (dicts from _push_row_from_report, in push order) to
+    mcg_clocking_tbl, one chunk per Orange transaction.
+
+    A chunk whose transaction is lost to a deadlock runs again, up to
+    PUSH_DEADLOCK_RETRIES times. Any other lost transaction, a failed commit,
+    or failed marking stops the push. Returns the MCGPushResult when every row
+    was pushed, and raises MCGPushError carrying it otherwise.
+    """
+    chunk_rows = max(1, int(chunk_rows)) if chunk_rows else _push_chunk_rows()
+    result = MCGPushResult(len(rows), chunk_rows)
+    cursor_orange = conn_orange.cursor()
+    cursor_emp = conn_emp.cursor()
+    try:
+        for start in range(0, len(rows), chunk_rows):
+            chunk = rows[start:start + chunk_rows]
+            span = f"rows {start + 1}-{start + len(chunk)}"
+            attempt = 0
+            while True:
+                try:
+                    done, failed = _push_mcg_chunk(conn_orange, cursor_orange, chunk)
+                    break
+                except _ChunkLost as lost:
+                    _rollback_quietly(conn_orange)
+                    if lost.retryable and attempt < PUSH_DEADLOCK_RETRIES:
+                        attempt += 1
+                        result.deadlock_retries += 1
+                        logging.warning(
+                            f"Orange push: {span} lost to a deadlock; retry {attempt} of {PUSH_DEADLOCK_RETRIES}."
+                        )
+                        sleep(2 * attempt)
+                        continue
+                    result.stop_reason = f"the Orange transaction for {span} was lost ({lost})"
+                    raise MCGPushError(result)
+
+            try:
+                conn_orange.commit()
+            except Exception as e:
+                _rollback_quietly(conn_orange)
+                result.stop_reason = f"committing {span} to Orange failed ({_describe_db_error(e)})"
+                raise MCGPushError(result)
+
+            if done:
+                try:
+                    _mark_rows_pushed(cursor_emp, [row['ID'] for row, _ in done])
+                    conn_emp.commit()
+                except Exception as e:
+                    _rollback_quietly(conn_emp)
+                    result.stop_reason = (
+                        f"the {len(done)} pushed rows of {span} are in Orange, but marking them Processed failed "
+                        f"({_describe_db_error(e)}); the next push marks them without inserting them again"
+                    )
+                    raise MCGPushError(result)
+
+            for row, outcome in done:
+                result.pushed_rows.append(row)
+                if outcome == "inserted":
+                    result.inserted += 1
+                else:
+                    result.already_in_orange += 1
+            result.failed.extend(failed)
+    finally:
+        for cursor in (cursor_orange, cursor_emp):
+            try:
+                cursor.close()
+            except Exception:
+                pass
+
+    if result.failed:
+        raise MCGPushError(result)
+    return result
+
+
+def _print_push_summary(result):
+    # The Node runner parses this first line (parseRunnerSummary).
+    print(f"Pushed to mcg_clocking_tbl: {result.pushed} rows, skipped: {result.pending}.")
+    print(
+        f"Orange push detail: inserted={result.inserted}, already_in_orange={result.already_in_orange}, "
+        f"failed={len(result.failed)}, not_attempted={result.pending - len(result.failed)}, "
+        f"deadlock_retries={result.deadlock_retries}, chunk_rows={result.chunk_rows}."
+    )
+
+
+def _exit_push_failed(exc):
+    """End the run with PUSH_FAILED_EXIT_CODE and the reason as the last stderr line."""
+    reason = str(exc) if isinstance(exc, MCGPushError) else _describe_db_error(exc)
+    print(f"Orange push failed: {reason}", file=sys.stderr, flush=True)
+    sys.exit(PUSH_FAILED_EXIT_CODE)
 
 
 def insert_data(df, conn_data_db, conn_orange_temp, insert_att, insert_mcg, force_replace=False):
@@ -1007,60 +1291,45 @@ def insert_data(df, conn_data_db, conn_orange_temp, insert_att, insert_mcg, forc
         print(f"Data insertion to tblAttendanceReport completed: "
               f"{inserted_count} new, {skipped_count} skipped (already exist), {error_count} errors.")
 
-    # Next, process records from tblAttendanceReport with Processed = 0, if requested.
+    # Next, push every pending Clock In/Out row to mcg_clocking_tbl, if requested
+    # (--insert-mcg). Same chunked push as --push-mcg, without its row limit.
     if insert_mcg:
         ensure_tbl_attendance_report_pushed_at(conn_data_db)
         if conn_orange_temp is None:
             raise Exception("ORANGE-TEMP connection is required for inserting into mcg_clocking_tbl.")
-        
-        cursor_data_db = conn_data_db.cursor()
+
+        cursor_data_db = conn_data_db.cursor(as_dict=True)
         cursor_data_db.execute(f"""
-            SELECT CardNo, Name, Title, Position, Department, CardType,
-                   Company, StaffNo, TrDateTime, TrDate,
-                   dtTransaction, TrController, ClockEvent, UnitNo
+            SELECT ID, StaffNo, TrDateTime, TrDate, TrController, ClockEvent, UnitNo
             FROM dbo.tblAttendanceReport
-            WHERE Processed = 0 AND ({_staff_prefix_clause('StaffNo')})
+            WHERE Processed = 0
+              AND ClockEvent IN ('Clock In', 'Clock Out')
+              AND ({_staff_prefix_clause('StaffNo')})
+            ORDER BY TrDateTime ASC, StaffNo ASC
         """)
         rows_to_process = cursor_data_db.fetchall()
-        
+        cursor_data_db.close()
+
         if rows_to_process:
-            cursor_orange = conn_orange_temp.cursor()
-            update_cursor = conn_data_db.cursor()
-
-            for row in rows_to_process:
-                row_dict = {
-                    'CardNo': row[0],
-                    'Name': row[1],
-                    'Title': row[2],
-                    'Position': row[3],
-                    'Department': row[4],
-                    'CardType': row[5],
-                    'Company': row[6],
-                    'StaffNo': row[7],
-                    'Transaction Date Time': row[8],
-                    'Transaction Date': row[9],
-                    'Transaction Status': row[10],
-                    'TrController': row[11],
-                    'ClockEvent': row[12],
-                    'UnitNo': row[13]
-                }
-                
-                success = insert_data_to_mcg_clocking_tbl(row_dict, cursor_orange, update_cursor)
-                if success:
-                    mcg_success_count += 1
-
-            conn_orange_temp.commit()
-            update_cursor.connection.commit()
-            cursor_orange.close()
-            update_cursor.close()
-
-            print(f"Data inserted into mcg_clocking_tbl successfully. "
-                  f"{mcg_success_count} rows inserted.")
+            try:
+                result = _push_rows_to_mcg(
+                    conn_orange_temp, conn_data_db, [_push_row_from_report(r) for r in rows_to_process]
+                )
+            except MCGPushError as e:
+                _print_push_summary(e.result)
+                raise
+            _print_push_summary(result)
+            mcg_success_count = result.pushed
         else:
             print("No records with Processed = 0 found for mcg_clocking_tbl insertion.")
     return inserted_count, skipped_count, mcg_success_count, error_count, last_ok_dt, last_ok_card
 
 def push_pending_to_mcg_clocking_tbl(config, limit_rows, dry_run=False, start_date=None, end_date=None, staff_no=None, repush=False):
+    """
+    Push up to limit_rows pending Clock In/Out rows, oldest first, through
+    _push_rows_to_mcg. Returns (pushed, skipped, total, pushed_rows); raises
+    MCGPushError, after printing the summary, when any row was not pushed.
+    """
     conn_data_emp = connect_data_employee(config)
     conn_orange = connect_orange_temp(config)
     try:
@@ -1071,9 +1340,10 @@ def push_pending_to_mcg_clocking_tbl(config, limit_rows, dry_run=False, start_da
         filters = ["ClockEvent IN ('Clock In', 'Clock Out')"]
         params = []
         # An explicit staff number targets exactly that person, the way the
-        # ingest query already treats --staff-no. Without one, stay restricted
-        # to MTI staff: a bulk push must never sweep up contractors, whose
-        # rows are not meant to reach RanHR unless asked for by name.
+        # ingest query already treats --staff-no. Without one, a bulk push
+        # covers the staff-number prefixes in ATTENDANCE_STAFF_PREFIXES (MTI
+        # by default); a contractor company reaches RanHR only once its prefix
+        # is listed there.
         if staff_no:
             filters.append("StaffNo = %s")
             params.append(staff_no)
@@ -1112,40 +1382,17 @@ def push_pending_to_mcg_clocking_tbl(config, limit_rows, dry_run=False, start_da
             print("No pending rows to push (Processed=0).")
             return 0, 0, 0, []
 
-        cursor_orange = conn_orange.cursor()
-        update_cursor = conn_data_emp.cursor()
+        if dry_run:
+            print(f"Pushed to mcg_clocking_tbl: 0 rows, skipped: {len(rows)}.")
+            return 0, len(rows), len(rows), []
 
-        pushed = 0
-        skipped = 0
-        pushed_rows = []
-        for r in rows:
-            row_dict = {
-                'ID': r.get('ID'),
-                'StaffNo': r.get('StaffNo'),
-                'Transaction Date Time': r.get('TrDateTime'),
-                'Transaction Date': r.get('TrDate'),
-                'TrController': r.get('TrController'),
-                'ClockEvent': r.get('ClockEvent'),
-                'UnitNo': r.get('UnitNo')
-            }
-            if dry_run:
-                skipped += 1
-                continue
-            ok = insert_data_to_mcg_clocking_tbl(row_dict, cursor_orange, update_cursor)
-            if ok:
-                pushed += 1
-                pushed_rows.append(row_dict)
-            else:
-                skipped += 1
-
-        if not dry_run:
-            conn_orange.commit()
-            conn_data_emp.commit()
-
-        cursor_orange.close()
-        update_cursor.close()
-        print(f"Pushed to mcg_clocking_tbl: {pushed} rows, skipped: {skipped}.")
-        return pushed, skipped, len(rows), pushed_rows
+        try:
+            result = _push_rows_to_mcg(conn_orange, conn_data_emp, [_push_row_from_report(r) for r in rows])
+        except MCGPushError as e:
+            _print_push_summary(e.result)
+            raise
+        _print_push_summary(result)
+        return result.pushed, result.pending, result.total, result.pushed_rows
     finally:
         try:
             conn_data_emp.close()
@@ -1256,7 +1503,7 @@ def send_media_group(chatid, message, file_path, file_type, api_url, config=None
     else:
         print('No chat ID provided, skipping WhatsApp message sending.')
 
-def send_whatsapp_push_report(config, waid, title, total_transactions, valid_transactions, invalid_transactions, inserted_count, slot, pushed_rows, pushed_count, push_total, dry_run=False):
+def send_whatsapp_push_report(config, waid, title, total_transactions, valid_transactions, invalid_transactions, inserted_count, slot, pushed_rows, pushed_count, push_total, dry_run=False, status_line="Completed"):
     if dry_run:
         return
     if waid is None or str(waid).strip() == "":
@@ -1269,18 +1516,57 @@ def send_whatsapp_push_report(config, waid, title, total_transactions, valid_tra
         f"➕ New Insert: {inserted_count}\n"
         f"🚀 Push Evaluated: {push_total} | Success: {pushed_count}\n"
         f"🕒 Slot: {slot}\n"
-        f"Completed"
+        f"{status_line}"
     )
-    df = pd.DataFrame(pushed_rows)
-    if len(df) > 0:
-        filename = f"attendance_push_{slot.replace(':','').replace('T','_')}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-        df.to_csv(filename, index=False)
-        send_media_group(waid, msg, filename, 'document', config['whatsapp_api_url'], config)
+    # The push is already committed: a report that cannot be built or sent
+    # is logged, never turned into a failed push.
+    try:
+        df = pd.DataFrame(pushed_rows)
+        if len(df) > 0:
+            filename = f"attendance_push_{slot.replace(':','').replace('T','_')}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+            df.to_csv(filename, index=False)
+            send_media_group(waid, msg, filename, 'document', config['whatsapp_api_url'], config)
+        else:
+            tmp_name = f"attendance_push_{slot.replace(':','').replace('T','_')}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+            with open(tmp_name, "w", encoding="utf-8") as f:
+                f.write(msg)
+            send_media_group(waid, msg, tmp_name, 'document', config['whatsapp_api_url'], config)
+    except Exception as e:
+        logging.error(f"WhatsApp push report failed: {e}")
+
+
+def _record_failed_push(config, waid, title, scan_counts, slot, exc):
+    """
+    Keep what a push that raised MCGPushError did. An aborted push keeps the
+    previous slot, so the next 10-minute run retries; a push that only left
+    failed rows behind marks the slot done. Either way the error is stored,
+    and the rows that did reach Orange are reported.
+    """
+    save_auto_push_state(config, slot, str(exc), slot_done=not exc.aborted)
+    result = exc.result
+    if result.pushed <= 0:
+        # Nothing new reached Orange; skip the report rather than repeat an
+        # empty one every 10 minutes while Orange is unavailable.
+        return
+    if exc.aborted:
+        status_line = f"⚠️ Push stopped early: {result.pending} rows stay pending for the next push"
     else:
-        tmp_name = f"attendance_push_{slot.replace(':','').replace('T','_')}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
-        with open(tmp_name, "w", encoding="utf-8") as f:
-            f.write(msg)
-        send_media_group(waid, msg, tmp_name, 'document', config['whatsapp_api_url'], config)
+        status_line = f"⚠️ {len(result.failed)} rows failed and stay pending"
+    total_transactions, valid_transactions, invalid_transactions, inserted_count = scan_counts
+    send_whatsapp_push_report(
+        config,
+        waid,
+        title,
+        total_transactions,
+        valid_transactions,
+        invalid_transactions,
+        inserted_count,
+        slot,
+        result.pushed_rows,
+        result.pushed,
+        result.total,
+        status_line=status_line
+    )
 
 # --------------------------------------------------------------------------
 # 7.1 MISSING CLOCK OUT GENERATOR
@@ -1358,38 +1644,44 @@ def main():
 
     if args.push_now_report:
         slot = str(args.slot_override).strip() if args.slot_override else _auto_push_slot(_push_now())
+        title = "📊 Attendance (Manual Push)"
         try:
             pushed, skipped, total, pushed_rows = push_pending_to_mcg_clocking_tbl(config, int(args.push_limit), dry_run=DRY_RUN)
-            title = "📊 Attendance (Manual Push)"
-            send_whatsapp_push_report(
-                config,
-                WAID,
-                title,
-                0,
-                0,
-                0,
-                0,
-                slot,
-                pushed_rows,
-                pushed,
-                total,
-                dry_run=DRY_RUN
-            )
-            if not DRY_RUN:
-                save_auto_push_state(config, slot, None)
-            print(f"Manual push completed: pushed={pushed}, skipped={skipped}, total={total}, slot={slot}")
-            return
+        except MCGPushError as e:
+            _record_failed_push(config, WAID, title, (0, 0, 0, 0), slot, e)
+            _exit_push_failed(e)
         except Exception as e:
             if not DRY_RUN:
-                save_auto_push_state(config, slot, str(e))
+                save_auto_push_state(config, slot, _describe_db_error(e))
             raise
+        if not DRY_RUN:
+            save_auto_push_state(config, slot, None)
+        send_whatsapp_push_report(
+            config,
+            WAID,
+            title,
+            0,
+            0,
+            0,
+            0,
+            slot,
+            pushed_rows,
+            pushed,
+            total,
+            dry_run=DRY_RUN
+        )
+        print(f"Manual push completed: pushed={pushed}, skipped={skipped}, total={total}, slot={slot}")
+        return
 
     if args.push_mcg and (not args.run_10min):
-        push_pending_to_mcg_clocking_tbl(
-            config, int(args.push_limit), dry_run=DRY_RUN,
-            start_date=args.push_start_date, end_date=args.push_end_date,
-            staff_no=args.push_staff_no, repush=bool(args.repush)
-        )
+        try:
+            push_pending_to_mcg_clocking_tbl(
+                config, int(args.push_limit), dry_run=DRY_RUN,
+                start_date=args.push_start_date, end_date=args.push_end_date,
+                staff_no=args.push_staff_no, repush=bool(args.repush)
+            )
+        except MCGPushError as e:
+            _exit_push_failed(e)
         return
 
     if args.incremental:
@@ -1614,12 +1906,28 @@ def main():
         )
         print("Data inserted into the respective tables successfully.")
 
+    # A failed push still lets this run save the ingest watermark below; the
+    # run then exits with PUSH_FAILED_EXIT_CODE so the runner records a failure.
+    push_failure = None
     if args.run_10min:
         should_push, slot = should_auto_push_now(config, int(args.push_window_minutes), dry_run=DRY_RUN)
         if should_push and slot is not None:
+            title = "📊 Attendance (Incremental)"
+            scan_counts = (total_transactions, valid_transactions, invalid_transactions, inserted_count)
             try:
                 pushed, skipped, total, pushed_rows = push_pending_to_mcg_clocking_tbl(config, int(args.push_limit), dry_run=DRY_RUN)
-                title = f"📊 Attendance (Incremental)"
+            except MCGPushError as e:
+                push_failure = e
+                _record_failed_push(config, WAID, title, scan_counts, slot, e)
+            except Exception as e:
+                # Orange or EmployeeWorkflow unreachable, or another error
+                # before any row was pushed: the next run tries this slot again.
+                push_failure = e
+                if not DRY_RUN:
+                    save_auto_push_state(config, slot, _describe_db_error(e))
+            else:
+                if not DRY_RUN:
+                    save_auto_push_state(config, slot, None)
                 send_whatsapp_push_report(
                     config,
                     WAID,
@@ -1634,11 +1942,6 @@ def main():
                     total,
                     dry_run=DRY_RUN
                 )
-                if not DRY_RUN:
-                    save_auto_push_state(config, slot, None)
-            except Exception as e:
-                if not DRY_RUN:
-                    save_auto_push_state(config, slot, str(e))
 
     if args.incremental and (not DRY_RUN):
         try:
@@ -1693,6 +1996,9 @@ def main():
     if not args.incremental and not args.no_report and output_filename:
         send_media_group(WAID, WHATSAPP_MESSAGE, output_filename, 'document', config['whatsapp_api_url'], config)
         print("Report sent to WhatsApp group (if --waid was provided).")
+
+    if push_failure is not None:
+        _exit_push_failed(push_failure)
 
 if __name__ == '__main__':
     main()

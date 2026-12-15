@@ -1012,3 +1012,23 @@ Verification:
 - Verification: all 16,975 rows marked as pushed since 2026-12-01 exist in `mcg_clocking_tbl`, matched on `finger_print_id`, `date_time`, and `function_key`, and no Clock In/Out row is pending. Every source scan from 2026-12-01 to 2026-12-14 is in `tblAttendanceReport`; 2026-12-15 is complete up to the 8-hour ingest lag
 - Deploy change: after `git pull` on the server, run `docker compose restart backend`, because the code no longer hot-reloads
 - `docs/openapi.yaml` unchanged: no API contract change
+
+2026-12-15
+
+## Fix:
+- Orange push error handling (follow-up to the catch-up push above)
+
+## Changes:
+- `backend/attendance_report_modv8_1.py`: the push (`_push_rows_to_mcg`) commits chunks of `ATTENDANCE_PUSH_CHUNK_ROWS` rows (default 100) in Orange before it marks them. After every error it checks whether its Orange transaction survived, reruns a deadlocked chunk up to two times, stops on a lost transaction, a failed commit, or failed marking, and leaves rows whose own insert failed pending
+- A push that does not get every row through exits with code 2, with `Orange push failed: <reason>` as the last stderr line. `--run-10min` saves the ingest watermark first. `save_auto_push_state` takes `slot_done`, so a push that only left failed rows behind closes its slot and keeps the error
+- The WhatsApp push report lists the rows that reached Orange when a push fails part way and ends with a warning line instead of `Completed`. Report errors are logged instead of failing the push
+- `--insert-mcg` uses the same push; `insert_data_to_mcg_clocking_tbl` is removed
+- Added `backend/utils/processExit.ts` (`describeFailedExit`): a failed run's `error` now ends with the script's last stderr line
+- Added `backend/tests/test_mcg_push.py` (20 `unittest` tests) and `backend/utils/processExit.test.ts` (4 tests)
+
+## Notes:
+- Replayed with the test fakes, the push from before this change repeats the 2026-12-15 failure: through a deadlock lasting three attempts it inserted 14 of 30 rows outside a transaction, failed its commit with error 3902, and marked nothing. The new push stops with nothing inserted outside a transaction
+- A probe on EmployeeWorkflow with a session temp table confirmed what the push relies on: a pymssql connection starts with `@@TRANCOUNT, XACT_STATE()` at `(1, 1)`; a statement error keeps `(1, 1)`; a transaction-aborting error leaves `(0, 0)`, after which COMMIT fails with `Cannot commit transaction: (3902, ...)`; `rollback()` restores `(1, 1)`
+- Verification passed: Python tests 20/20; `npx vitest run` 8/8; `npx tsc -p tsconfig.node.json --noEmit` shows only its three existing errors; ESLint clean on the changed TypeScript files; both Python files parse with the Python 3.9 grammar of the production image. A `--push-now-report --dry-run` with the production `.env` read 0 pending rows and left `mcg_push_v1` at `2026-12-15T12` with no error. No push to Orange ran
+- `docs/openapi.yaml` 1.0.1: `POST /api/operations/attendance/push` now says that its job ends `failed` when any row is not pushed. No route, payload, or status code changed
+- Deploy: `git pull`, then `docker compose restart backend` outside the 00:00 and 12:00 WITA push minutes
