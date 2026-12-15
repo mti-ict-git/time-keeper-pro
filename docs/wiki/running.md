@@ -86,6 +86,8 @@ Notes:
 
 - The `web` container uses `VITE_BACKEND_URL=http://backend:5000` (see [docker-compose.yml](file:///c:/Scripts/Projects/time-keeper-pro/docker-compose.yml#L27-L44)).
 - The MSSQL server is not provisioned by Compose and must be reachable from the containers.
+- The backend container runs `npm run server`, without watch mode. If the API process dies, the container exits and `restart: unless-stopped` starts it again. The code is bind-mounted, so after a `git pull` run `docker compose restart backend` to load it.
+- `npm run dev:full` uses the same `.env`. With the production databases and `ATTENDANCE_ENABLED=true`, a workstation runs the real ingest and Orange push next to production. Disable the runner locally unless you intend that.
 
 ## Database Schema Setup
 
@@ -116,4 +118,9 @@ npm run test:watch
 - Missing tables:
   - Some endpoints return empty results when optional tables are absent (e.g., `ScheduleChangeLog`, `AttendanceScheduleLock`).
   - `tblAttendanceReport`, `MTIUsers`, and `Users` are expected to exist already; ensure they are present in the Main DB.
+- Backend container shows `Up ... (unhealthy)` and port 5000 refuses connections:
+  - The API process is not running. Save its log first (`docker logs -t --tail 200 timekeeper-backend > backend.log 2>&1`), then run `docker compose restart backend`.
+  - The API takes a while to start listening, about 20 s on a workstation. A `curl -s` sent straight after the restart prints nothing; use `curl -sS` to see the connection error, and retry.
+- The UI shows `Failed to fetch …: 500` with no other message:
+  - The Vite proxy could not reach the backend, because it is down or still starting. Errors from the backend itself always include a message.
 

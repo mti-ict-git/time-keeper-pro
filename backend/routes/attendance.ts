@@ -8,6 +8,7 @@ import { getPool } from "../db";
 import { getDataDbPool } from "../dataDb";
 import { getTableColumns } from "../utils/introspection";
 import { formatTime, formatDate, toBoolNextDay } from "../utils/format";
+import { errorMessage, runThenReschedule } from "../utils/scheduler";
 
 export const attendanceRouter = Router();
 
@@ -1085,6 +1086,19 @@ async function saveAttendanceRunnerLog(log: AttendanceRunLog): Promise<void> {
   );
 }
 
+/**
+ * Recording a run must never fail the run it records: the ingest and push are
+ * already done. A throw from here used to escape the scheduler timer and kill
+ * the process (2026-12-09).
+ */
+async function saveAttendanceRunnerLogSafely(log: AttendanceRunLog, context: Record<string, unknown>): Promise<void> {
+  try {
+    await saveAttendanceRunnerLog(log);
+  } catch (err) {
+    logRunner("run_log_save_failed", { ...context, error: errorMessage(err) });
+  }
+}
+
 async function runAttendancePython(): Promise<AttendanceRunLog> {
   const scriptAbs = path.resolve(process.cwd(), attScriptRel);
   const args: string[] = [
@@ -1122,7 +1136,7 @@ async function runAttendanceNow(): Promise<void> {
   try {
     const log = await runAttendancePython();
     attLastRun = log;
-    await saveAttendanceRunnerLog(log);
+    await saveAttendanceRunnerLogSafely(log, { runId });
     const summary = parseRunnerSummary(log.stdout ?? "");
     logRunner("run_end", {
       runId,
@@ -1133,6 +1147,10 @@ async function runAttendanceNow(): Promise<void> {
       ...summary,
       error: log.success ? null : log.error ?? null,
     });
+  } catch (err) {
+    // Both the scheduler timer and POST /runner/run await this, and neither
+    // may see it reject: Node would exit on the unhandled rejection.
+    logRunner("run_error", { runId, error: errorMessage(err) });
   } finally {
     attRunning = false;
   }
@@ -1148,9 +1166,8 @@ function scheduleAttendanceNext(): void {
   const ms = Math.max(1, attIntervalMinutes) * 60 * 1000;
   attNextRunAt = new Date(Date.now() + ms);
   logRunner("scheduled", { nextRunAt: attNextRunAt.toISOString(), intervalMinutes: attIntervalMinutes });
-  attTimer = setTimeout(async () => {
-    await runAttendanceNow();
-    scheduleAttendanceNext();
+  attTimer = setTimeout(() => {
+    void runThenReschedule("[AttendanceRunner]", runAttendanceNow, scheduleAttendanceNext);
   }, ms);
 }
 
@@ -1234,7 +1251,7 @@ attendanceRouter.post("/runner/dry-run", async (req: Request, res: Response) => 
   try {
     const log = await runAttendancePythonWithArgs(args, { ATTENDANCE_WAID: "" });
     attLastRun = log;
-    await saveAttendanceRunnerLog(log);
+    await saveAttendanceRunnerLogSafely(log, { mode: "dry-run" });
     const summary = parseRunnerSummary(log.stdout ?? "");
     const csvName = extractExportedCsvName(log.stdout ?? "");
     let csvPreview: Awaited<ReturnType<typeof readCsvPreview>> | null = null;
@@ -1298,7 +1315,7 @@ attendanceRouter.post("/push-now", async (req: Request, res: Response) => {
   try {
     const log = await runAttendancePythonWithArgs(args);
     attLastRun = log;
-    await saveAttendanceRunnerLog(log);
+    await saveAttendanceRunnerLogSafely(log, { mode: "push-now" });
     const summary = parseRunnerSummary(log.stdout ?? "");
     res.status(log.success ? 200 : 500).json({
       mode: "push-now",

@@ -11,6 +11,12 @@ services:
     ports:
       - "5000:5000"
     restart: unless-stopped
+    # No watch mode: `tsx watch` only reruns a crashed server on a file change,
+    # which left this container "Up (unhealthy)" with nothing listening for six
+    # days (2026-12-09). Plain `tsx` exits with the server and `restart` brings
+    # it back. Repeated from Dockerfile.backend so it applies without an image
+    # rebuild. After a `git pull`, run `docker compose restart backend`.
+    command: ["npm", "run", "server"]
     healthcheck:
       test: ["CMD-SHELL", "node -e \"fetch('http://localhost:5000/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 20s

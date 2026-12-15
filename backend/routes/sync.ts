@@ -2,6 +2,7 @@ import { Router, Request, Response } from "express";
 import sql from "mssql";
 import { runScheduleSync, SyncResult } from "../sync";
 import { getPool } from "../db";
+import { errorMessage, runThenReschedule } from "../utils/scheduler";
 
 export const syncRouter = Router();
 
@@ -58,6 +59,19 @@ async function saveLog(log: SyncLog): Promise<void> {
   await req.query(
     "INSERT INTO SyncLogs (timestamp, total, updated, inserted, unchanged, success, error, detailsUpdated, detailsInserted, runId) VALUES (@timestamp, @total, @updated, @inserted, @unchanged, @success, @error, @detailsUpdated, @detailsInserted, @runId)"
   );
+}
+
+/**
+ * A sync whose log cannot be written still happened. The failure path writes
+ * its log exactly when the database is likely down, and a throw from there used
+ * to escape the scheduler timer and kill the process.
+ */
+async function saveLogSafely(log: SyncLog): Promise<void> {
+  try {
+    await saveLog(log);
+  } catch (err) {
+    console.error("[Sync] Failed to save sync log:", errorMessage(err));
+  }
 }
 
 async function fetchLogs(limit: number, offset: number, withChangesOnly: boolean): Promise<{ rows: SyncLog[]; total: number }> {
@@ -153,29 +167,27 @@ function scheduleNext() {
   }
   const ms = Math.max(1, intervalMinutes) * 60 * 1000;
   nextRunAt = new Date(Date.now() + ms);
-  timer = setTimeout(async () => {
-    await runNow();
-    if (retrying) {
-      const m = Math.min(retryBaseMs * Math.pow(2, Math.max(0, retryCount - 1)), retryMaxMs);
-      scheduleAfter(m);
-    } else {
-      scheduleNext();
-    }
+  timer = setTimeout(() => {
+    void runThenReschedule("[Sync]", runNow, scheduleAfterRun);
   }, ms);
 }
 
 function scheduleAfter(ms: number) {
   if (timer) clearTimeout(timer);
   nextRunAt = new Date(Date.now() + ms);
-  timer = setTimeout(async () => {
-    await runNow();
-    if (retrying) {
-      const m = Math.min(retryBaseMs * Math.pow(2, Math.max(0, retryCount - 1)), retryMaxMs);
-      scheduleAfter(m);
-    } else {
-      scheduleNext();
-    }
+  timer = setTimeout(() => {
+    void runThenReschedule("[Sync]", runNow, scheduleAfterRun);
   }, ms);
+}
+
+/** Backs off after a failed sync, otherwise keeps the regular interval. */
+function scheduleAfterRun(): void {
+  if (retrying) {
+    const m = Math.min(retryBaseMs * Math.pow(2, Math.max(0, retryCount - 1)), retryMaxMs);
+    scheduleAfter(m);
+  } else {
+    scheduleNext();
+  }
 }
 
 async function runNow() {
@@ -200,28 +212,30 @@ async function runNow() {
 
   running = true;
   try {
-    const result = await runScheduleSync();
-    lastRun = { ...result, success: true };
-    await saveLog(lastRun);
-    retrying = false;
-    retryCount = 0;
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    lastRun = {
-      total: 0,
-      updated: 0,
-      inserted: 0,
-      unchanged: 0,
-      detailsUpdated: [],
-      detailsInserted: [],
-      timestamp: new Date(),
-      runId: "",
-      success: false,
-      error: message,
-    };
-    await saveLog(lastRun);
-    retrying = true;
-    retryCount += 1;
+    let log: SyncLog;
+    try {
+      const result = await runScheduleSync();
+      log = { ...result, success: true };
+      retrying = false;
+      retryCount = 0;
+    } catch (err) {
+      log = {
+        total: 0,
+        updated: 0,
+        inserted: 0,
+        unchanged: 0,
+        detailsUpdated: [],
+        detailsInserted: [],
+        timestamp: new Date(),
+        runId: "",
+        success: false,
+        error: errorMessage(err),
+      };
+      retrying = true;
+      retryCount += 1;
+    }
+    lastRun = log;
+    await saveLogSafely(log);
   } finally {
     running = false;
   }

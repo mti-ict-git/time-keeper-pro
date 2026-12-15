@@ -24,4 +24,7 @@ ENV NODE_ENV=development
 
 EXPOSE 5000
 
-CMD ["npm", "run", "server:dev"]
+# Not `server:dev`: under `tsx watch` a crashed server is only rerun on a file
+# change, so the container stays up but serves nothing. Plain `tsx` exits with
+# the server, and the compose restart policy brings the container back.
+CMD ["npm", "run", "server"]

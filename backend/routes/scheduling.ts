@@ -4,6 +4,7 @@ import sql from "mssql";
 import { getPool } from "../db";
 import { getOrangePool } from "../orangeDb";
 import { formatDate, formatTime, toBoolNextDay } from "../utils/format";
+import { errorMessage, runThenReschedule } from "../utils/scheduler";
 import type { MtiUserRow, SchedulingEmployee, MtiScheduleComboRow, ScheduleCombo } from "../types/scheduling";
 
 function mapRow(row: MtiUserRow): SchedulingEmployee {
@@ -791,6 +792,19 @@ async function saveOrangePrefetchLog(log: OrangePrefetchLog): Promise<void> {
   );
 }
 
+/**
+ * A sweep whose log cannot be written still happened. The failure path writes
+ * its log exactly when the database is likely down, and a throw from there used
+ * to escape the timer (or the startup sweep) and kill the process.
+ */
+async function saveOrangePrefetchLogSafely(log: OrangePrefetchLog): Promise<void> {
+  try {
+    await saveOrangePrefetchLog(log);
+  } catch (err) {
+    console.error("[OrangeScheduleDaily] Failed to save prefetch log:", errorMessage(err));
+  }
+}
+
 async function loadOrangePrefetchSettings(): Promise<void> {
   await ensureOrangePrefetchSettingsTable();
   const pool = await getPool();
@@ -914,7 +928,7 @@ async function runOrangePrefetchNow(opts?: { force?: boolean }): Promise<void> {
       durationMs: Date.now() - startedAt,
       success: true,
     };
-    await saveOrangePrefetchLog(orangePrefetchLastRun);
+    await saveOrangePrefetchLogSafely(orangePrefetchLastRun);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     orangePrefetchLastRun = {
@@ -927,7 +941,7 @@ async function runOrangePrefetchNow(opts?: { force?: boolean }): Promise<void> {
       success: false,
       error: message,
     };
-    await saveOrangePrefetchLog(orangePrefetchLastRun);
+    await saveOrangePrefetchLogSafely(orangePrefetchLastRun);
   } finally {
     orangePrefetchRunning = false;
   }
@@ -941,9 +955,8 @@ function scheduleOrangePrefetchNext(): void {
   }
   const ms = Math.max(1, orangePrefetchIntervalMinutes) * 60 * 1000;
   orangePrefetchNextRunAt = new Date(Date.now() + ms);
-  orangePrefetchTimer = setTimeout(async () => {
-    await runOrangePrefetchNow();
-    scheduleOrangePrefetchNext();
+  orangePrefetchTimer = setTimeout(() => {
+    void runThenReschedule("[OrangeScheduleDaily]", runOrangePrefetchNow, scheduleOrangePrefetchNext);
   }, ms);
 }
 
@@ -961,7 +974,9 @@ async function initializeOrangePrefetchScheduler(): Promise<void> {
     // into repeated full sweeps.
     if (orangePrefetchEnabled) {
       setTimeout(() => {
-        void runOrangePrefetchNow();
+        runOrangePrefetchNow().catch((err: unknown) => {
+          console.error("[OrangeScheduleDaily] Startup sweep failed:", errorMessage(err));
+        });
       }, ORANGE_PREFETCH_STARTUP_DELAY_MS);
     }
   } catch (err) {
@@ -1083,7 +1098,7 @@ schedulingRouter.post("/by-date/prefetch/backfill", async (req: Request, res: Re
       durationMs: Date.now() - startedAt,
       success: true,
     };
-    await saveOrangePrefetchLog({
+    await saveOrangePrefetchLogSafely({
       timestamp,
       dates,
       totalEmployees: employeeIds.length,
@@ -1105,7 +1120,7 @@ schedulingRouter.post("/by-date/prefetch/backfill", async (req: Request, res: Re
       success: false,
       error: message,
     };
-    await saveOrangePrefetchLog({
+    await saveOrangePrefetchLogSafely({
       timestamp,
       dates: [`${from}..${to}`],
       totalEmployees: 0,

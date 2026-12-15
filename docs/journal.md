@@ -992,3 +992,21 @@ Verification:
 - Added `Halte SS - Makarti` to the default attendance ingest controller allowlist.
 - Updated functional specification and maintenance roadmap evidence.
 - Verification: Python AST parse passed; no production execution. `docs/openapi.yaml` reviewed and unchanged because API contracts are unaffected.
+
+2026-12-15
+
+## Fix:
+- Backend self-recovery after scheduler failures (production outage 2026-12-09 to 2026-12-15)
+
+## Changes:
+- Added `backend/utils/scheduler.ts` (`runThenReschedule`, `errorMessage`). The attendance runner, MTIUsers sync, and OrangeScheduleDaily prefetch timers now always arm their next run and never reject
+- Made run-log writes best effort in `backend/routes/attendance.ts` (runner, dry-run, push-now), `backend/routes/sync.ts`, and `backend/routes/scheduling.ts` (prefetch, startup sweep, backfill)
+- `docker-compose.yml` and `Dockerfile.backend` run the backend with `npm run server` instead of `server:dev` (`tsx watch`)
+- Added `backend/routes/schedulers.test.ts` and a Node `backend` test project in `vitest.config.ts`
+
+## Notes:
+- Incident: the production backend container showed "Up 4 weeks (unhealthy)" and refused connections on :5000. The last `AttendanceRunnerLogs` row is from 2026-12-09 17:41 (DB clock, UTC+7). The next run's Python saved its job state at 19:05 WITA but was never logged. The suspected crash path, a log insert rejecting inside the timer, is what the new tests reproduce. The container log from the crash was not captured here
+- `tsx watch` does not restart a crashed child: it waits for a file change, so the container kept running, and Docker's restart policy never fired. Docker also does not restart unhealthy containers
+- Raw scans kept arriving in `DataDBEnt.tblTransaction` during the outage, but nothing was ingested or pushed for 2026-12-09 to 2026-12-15. On 2026-12-15 a local `npm run dev:full` runner ingested the backlog and pushed part of it to Orange before it was stopped. Production was restarted by hand at about 13:40 WITA, and its runner took over from 13:50
+- Deploy change: after `git pull` on the server, run `docker compose restart backend`, because the code no longer hot-reloads
+- `docs/openapi.yaml` unchanged: no API contract change

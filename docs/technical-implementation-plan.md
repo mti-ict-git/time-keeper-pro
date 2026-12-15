@@ -10,3 +10,11 @@ Authentication uses `X-Operations-Key` with constant-time comparison. Network ac
 
 Attendance replay is idempotent at the Orange target through the existing `(finger_print_id, date_time, function_key)` lookup.
 
+## In-process schedulers
+
+The API process runs three loops: the MTIUsers sync (`backend/routes/sync.ts`), the OrangeScheduleDaily prefetch (`backend/routes/scheduling.ts`), and the attendance runner (`backend/routes/attendance.ts`). Every timer tick runs through `runThenReschedule` (`backend/utils/scheduler.ts`), which logs a failed run and always arms the next one. Writing a run's log row is best effort, because the failure path writes it exactly when the database is likely down.
+
+Node exits on an unhandled rejection, and neither timers nor Express 4 route handlers catch one, so the run functions must not reject. `backend/routes/schedulers.test.ts` takes the database down mid-loop to check this for each loop.
+
+The production container runs the API without watch mode (`npm run server`). If the process still dies, the container exits and the compose restart policy starts it again.
+
