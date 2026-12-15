@@ -66,3 +66,4 @@ Status: complete
   - This change ran no production ingest, push, or backfill.
 - OpenAPI reviewed: no change required. No route, payload, or status code was added or changed, and the runner, sync, and prefetch routes are not catalogued in `docs/openapi.yaml`.
 - Deploy: `git pull`, then `docker compose up -d backend`. This recreates the container with the new command, with no image rebuild. After later code updates, run `docker compose restart backend`, because the code no longer hot-reloads.
+- Deployed to production on 2026-12-15 at 14:10 WITA. The outage backlog (7,227 Clock In/Out rows from 2026-12-09 to 2026-12-15) reached Orange by 16:10 and was verified row by row; see `docs/journal.md`.
